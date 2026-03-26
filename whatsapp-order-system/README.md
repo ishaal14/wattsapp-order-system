@@ -10,12 +10,79 @@ whatsapp-order-system/
 ├── test_order_parser.py
 ├── ai_order_extractor.py
 ├── test_ai_order_extractor.py
+├── conversation_engine.py
+├── test_conversation_engine.py
 ├── README.md
 ├── requirements.txt
 └── Makefile
 ```
 
 Also included: `order_response.schema.json` (JSON shape for AI output), `pytest.ini` (optional `@pytest.mark.integration`).
+
+## Rich item schema
+
+The AI extractor now returns item-level fields needed for realistic grocery fulfillment:
+
+- `name`
+- `quantity`
+- `brand`
+- `size`
+- `variant`
+- `is_complete`
+- `missing_fields`
+- `clarification_question`
+
+Top-level keys remain:
+
+- `items`
+- `needs_clarification`
+- `clarification_questions`
+- `customer_language`
+- `notes`
+
+## How completeness is decided
+
+`ai_order_extractor.py` includes a simple `ITEM_RULES` config:
+
+- `milk`: `quantity + size + brand_or_any`
+- `eggs`: `quantity`
+- `bread`: `quantity + variant`
+- `water`: `quantity + size`
+- `pepsi`: `quantity + size`
+- `banana`: `quantity`
+- `tomatoes`: `quantity_or_weight`
+- `detergent`: `quantity + brand + size`
+
+After AI JSON is parsed and validated, these rules are applied to:
+
+- mark each item complete/incomplete
+- compute `missing_fields`
+- generate one clarification question per incomplete item
+- set top-level clarification fields
+
+## Conversation engine
+
+`conversation_engine.py` is a local in-memory state engine with:
+
+- session storage by `customer_id`
+- `messages` history
+- `current_order`
+- `pending_clarification` flag
+
+Main API:
+
+```python
+from conversation_engine import process_customer_message
+
+result = process_customer_message("customer_1", "bread")
+```
+
+Follow-up behavior:
+
+- if there are pending incomplete items, a new message is treated as clarification
+- follow-up fields are merged into existing incomplete items
+- then rules are re-applied to recompute completion/clarification
+- if still incomplete, clarification remains active
 
 ## Setup
 

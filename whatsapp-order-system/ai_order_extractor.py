@@ -1,11 +1,14 @@
 """
-OpenAI-backed grocery order extraction: raw message → validated ``dict`` (structured JSON).
+OpenAI-backed grocery order extraction: raw message -> validated structured dict.
 
-- ``OPENAI_API_KEY`` from the environment; main API: ``extract_order_with_ai(message) -> dict``.
-- Model returns JSON only; items use English names; missing quantity defaults to ``1``.
-- Responses are parsed and checked with ``validate_order_response``; bad input raises ``ValueError``.
+Main API:
+- extract_order_with_ai(message: str) -> dict
+- extract_order_as_json(message: str) -> str
 
-Shape matches ``order_response.schema.json`` (no extra keys).
+This module keeps a strict JSON schema, then applies simple item rules to decide:
+- is_complete
+- missing_fields
+- clarification_question
 """
 from __future__ import annotations
 
@@ -17,19 +20,34 @@ from openai import APIConnectionError, APIStatusError, OpenAI
 
 DEFAULT_MODEL = "gpt-4o-mini"
 
-SYSTEM_PROMPT = """You extract grocery orders from one user message.
-Return one JSON object only (no markdown, no commentary). Use exactly these keys and no others:
+SYSTEM_PROMPT = """You extract grocery orders from one customer message.
+Return one JSON object only (no markdown, no commentary).
+Use exactly these top-level keys and no others:
 
 {
-  "items": [ { "name": "<English product name>", "quantity": <positive integer> } ],
+  "items": [
+    {
+      "name": "<English product name>",
+      "quantity": <positive integer or null>,
+      "brand": "<string or null>",
+      "size": "<string or null>",
+      "variant": "<string or null>",
+      "is_complete": <boolean>,
+      "missing_fields": ["<string>", ...],
+      "clarification_question": "<string or null>"
+    }
+  ],
   "needs_clarification": <true|false>,
   "clarification_questions": [ "<string>", ... ],
-  "customer_language": "<e.g. english, urdu, mixed>",
+  "customer_language": "<english|urdu|arabic|mixed|other>",
   "notes": "<non-product text or empty string>"
 }
 
-Rules: Normalize product names to English (e.g. doodh→milk). If quantity is missing, use 1.
-needs_clarification false and clarification_questions [] when the order is clear.
+Rules:
+- Normalize item names to English (e.g. doodh -> milk, anday -> eggs).
+- Keep item names simple, singular where possible (banana, tomato, milk, bread).
+- If value is unknown, use null.
+- Return strict JSON only.
 """
 
 
@@ -68,13 +86,138 @@ _TOP_LEVEL_KEYS = (
     "notes",
 )
 
+
+ITEM_RULES: dict[str, dict[str, list[str]]] = {
+    "milk": {"required_fields": ["quantity", "size", "brand_or_any"]},
+    "eggs": {"required_fields": ["quantity"]},
+    "bread": {"required_fields": ["quantity", "variant"]},
+    "water": {"required_fields": ["quantity", "size"]},
+    "pepsi": {"required_fields": ["quantity", "size"]},
+    "banana": {"required_fields": ["quantity"]},
+    "bananas": {"required_fields": ["quantity"]},
+    "tomato": {"required_fields": ["quantity_or_weight"]},
+    "tomatoes": {"required_fields": ["quantity_or_weight"]},
+    "detergent": {"required_fields": ["quantity", "brand", "size"]},
+}
+
+
+def _normalize_name(name: str) -> str:
+    n = name.strip().lower()
+    aliases = {
+        "doodh": "milk",
+        "anday": "eggs",
+        "anda": "eggs",
+        "banana": "banana",
+        "bananas": "banana",
+        "tomatoes": "tomatoes",
+        "tomato": "tomatoes",
+    }
+    return aliases.get(n, n)
+
+
+def _is_present_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _needs_size_for_quantity_or_weight(size: Any) -> bool:
+    if not _is_present_str(size):
+        return True
+    token = str(size).lower()
+    units = ("kg", "g", "gram", "grams", "ml", "l", "litre", "liter")
+    return not any(unit in token for unit in units)
+
+
+def _compute_missing_fields(item: dict[str, Any]) -> list[str]:
+    name = _normalize_name(str(item["name"]))
+    required = ITEM_RULES.get(name, {}).get("required_fields", ["quantity"])
+    missing: list[str] = []
+
+    for req in required:
+        if req == "quantity":
+            if not isinstance(item.get("quantity"), int) or isinstance(item.get("quantity"), bool):
+                missing.append("quantity")
+        elif req == "brand":
+            if not _is_present_str(item.get("brand")):
+                missing.append("brand")
+        elif req == "size":
+            if not _is_present_str(item.get("size")):
+                missing.append("size")
+        elif req == "variant":
+            if not _is_present_str(item.get("variant")):
+                missing.append("variant")
+        elif req == "brand_or_any":
+    # brand is required unless explicitly handled later
+             if not _is_present_str(item.get("brand")):
+              missing.append("brand")
+        
+        
+        elif req == "quantity_or_weight":
+            has_quantity = isinstance(item.get("quantity"), int) and not isinstance(item.get("quantity"), bool)
+            has_weight = not _needs_size_for_quantity_or_weight(item.get("size"))
+            if not (has_quantity or has_weight):
+                missing.append("quantity_or_weight")
+
+    return missing
+
+
+def _clarification_question_for_item(item: dict[str, Any], missing_fields: list[str]) -> str | None:
+    if not missing_fields:
+        return None
+
+    name = _normalize_name(str(item["name"]))
+    quantity = item.get("quantity")
+    brand = item.get("brand")
+    size = item.get("size")
+
+    if name == "bread" and {"quantity", "variant"}.issubset(set(missing_fields)):
+        return "How many and what type of bread do you want"
+    if name == "water" and {"quantity", "size"}.issubset(set(missing_fields)):
+        return "How many and what size of water do you want"
+    if name == "milk":
+        if "brand" in missing_fields and _is_present_str(size):
+            return f"Which brand of {size} milk do you want"
+        if "size" in missing_fields and _is_present_str(brand):
+            return f"Which size of {brand} milk do you want"
+        if {"brand", "size"}.issubset(set(missing_fields)):
+            return "Which brand and size of milk do you want"
+    if name == "pepsi" and "size" in missing_fields and isinstance(quantity, int):
+        return f"Which size of pepsi do you want for {quantity}"
+    if name == "detergent" and set(missing_fields) == {"brand", "size"}:
+        return "Which brand and size of detergent do you want"
+    if name == "tomatoes" and "quantity_or_weight" in missing_fields:
+        return "How many tomatoes or what weight do you want"
+
+    if len(missing_fields) == 1:
+        return f"Please provide {missing_fields[0]} for {name}"
+    joined = ", ".join(missing_fields)
+    return f"Please provide {joined} for {name}"
+
+
+def apply_item_rules(order: dict[str, Any]) -> dict[str, Any]:
+    questions: list[str] = []
+
+    for item in order["items"]:
+        item["name"] = _normalize_name(str(item["name"]))
+        missing_fields = _compute_missing_fields(item)
+        item["missing_fields"] = missing_fields
+        item["is_complete"] = len(missing_fields) == 0
+        item["clarification_question"] = _clarification_question_for_item(item, missing_fields)
+        if item["clarification_question"]:
+            questions.append(item["clarification_question"])
+
+    deduped_questions = list(dict.fromkeys(questions))
+    order["clarification_questions"] = deduped_questions
+    order["needs_clarification"] = len(deduped_questions) > 0
+    return order
+
+
 def _ordered_response(data: dict[str, Any]) -> dict[str, Any]:
     """Return a new dict with keys in the expected output order."""
     return {key: data[key] for key in _TOP_LEVEL_KEYS}
 
 
 def validate_order_response(data: dict[str, Any]) -> None:
-    """Check required keys, types, and item ``name`` / ``quantity``. Raises ``ValueError`` if invalid."""
+    """Strict validation for top-level and item-level schema."""
     if not isinstance(data, dict):
         raise ValueError("Invalid order: root must be a JSON object")
 
@@ -106,7 +249,16 @@ def validate_order_response(data: dict[str, Any]) -> None:
                 f"Invalid AI response: clarification_questions[{i}] must be a string"
             )
 
-    item_allowed = {"name", "quantity"}
+    item_allowed = {
+        "name",
+        "quantity",
+        "brand",
+        "size",
+        "variant",
+        "is_complete",
+        "missing_fields",
+        "clarification_question",
+    }
     for idx, item in enumerate(data["items"]):
         if not isinstance(item, dict):
             raise ValueError(f"Invalid AI response: items[{idx}] must be an object")
@@ -131,18 +283,46 @@ def validate_order_response(data: dict[str, Any]) -> None:
         item["name"] = name
 
         if "quantity" not in item:
-            raise ValueError(
-                f"Invalid AI response: items[{idx}] ({name!r}) missing 'quantity' (must be an integer > 0)"
-            )
+            raise ValueError(f"Invalid AI response: items[{idx}] missing 'quantity'")
         qty = item["quantity"]
-        if isinstance(qty, bool) or not isinstance(qty, int):
+        if qty is not None:
+            if isinstance(qty, bool) or not isinstance(qty, int):
+                raise ValueError(
+                    f"Invalid AI response: items[{idx}] ({name!r}) 'quantity' must be an integer > 0 if present"
+                )
+            if qty < 1:
+                raise ValueError(
+                    f"Invalid AI response: quantity for item at index {idx} ({name!r}) must be positive, got {qty}"
+                )
+
+        for key in ("brand", "size", "variant"):
+            if key not in item:
+                raise ValueError(f"Invalid AI response: items[{idx}] missing '{key}'")
+            value = item[key]
+            if value is not None and not isinstance(value, str):
+                raise ValueError(
+                    f"Invalid AI response: items[{idx}] '{key}' must be a string or null"
+                )
+            if isinstance(value, str):
+                item[key] = value.strip() or None
+
+        if "is_complete" not in item or not isinstance(item["is_complete"], bool):
+            raise ValueError(f"Invalid AI response: items[{idx}] 'is_complete' must be a boolean")
+
+        if "missing_fields" not in item or not isinstance(item["missing_fields"], list):
+            raise ValueError(f"Invalid AI response: items[{idx}] 'missing_fields' must be a list")
+        for j, field in enumerate(item["missing_fields"]):
+            if not isinstance(field, str):
+                raise ValueError(
+                    f"Invalid AI response: items[{idx}] missing_fields[{j}] must be a string"
+                )
+
+        if "clarification_question" not in item:
+            raise ValueError(f"Invalid AI response: items[{idx}] missing 'clarification_question'")
+        cq = item["clarification_question"]
+        if cq is not None and not isinstance(cq, str):
             raise ValueError(
-                f"Invalid AI response: items[{idx}] ({name!r}) 'quantity' must be an integer > 0, "
-                f"not {type(qty).__name__}"
-            )
-        if qty < 1:
-            raise ValueError(
-                f"Invalid AI response: quantity for item at index {idx} ({name!r}) must be positive, got {qty}"
+                f"Invalid AI response: items[{idx}] 'clarification_question' must be a string or null"
             )
 
 
@@ -189,6 +369,7 @@ def extract_order_with_ai(message: str) -> dict:
         _default_item_quantities(data["items"])
 
     validate_order_response(data)
+    apply_item_rules(data)
     # Ensure stable key order for the UI / integrations that expect this format.
     return _ordered_response(data)
 

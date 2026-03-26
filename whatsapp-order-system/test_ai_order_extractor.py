@@ -6,6 +6,7 @@ import pytest
 from openai import OpenAIError
 
 from ai_order_extractor import (
+    apply_item_rules,
     extract_order_as_json,
     extract_order_with_ai,
     validate_order_response,
@@ -36,7 +37,18 @@ def _patch_openai_client(monkeypatch, completion_content: str):
 
 def test_valid_response(monkeypatch):
     payload = {
-        "items": [{"name": "milk", "quantity": 2}],
+        "items": [
+            {
+                "name": "milk",
+                "quantity": 2,
+                "brand": "almarai",
+                "size": "1L",
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            }
+        ],
         "needs_clarification": False,
         "clarification_questions": [],
         "customer_language": "english",
@@ -48,6 +60,7 @@ def test_valid_response(monkeypatch):
     result = extract_order_with_ai("2 milk")
     assert result["items"][0]["name"] == "milk"
     assert result["items"][0]["quantity"] == 2
+    assert result["items"][0]["is_complete"] is True
 
 
 def test_missing_keys(monkeypatch):
@@ -97,7 +110,17 @@ def test_validate_order_response_requires_item_name_and_quantity():
     with pytest.raises(ValueError, match=r"missing 'quantity'"):
         validate_order_response(
             {
-                "items": [{"name": "milk"}],
+                "items": [
+                    {
+                        "name": "milk",
+                        "brand": None,
+                        "size": None,
+                        "variant": None,
+                        "is_complete": False,
+                        "missing_fields": [],
+                        "clarification_question": None,
+                    }
+                ],
                 "needs_clarification": False,
                 "clarification_questions": [],
                 "customer_language": "english",
@@ -108,7 +131,19 @@ def test_validate_order_response_requires_item_name_and_quantity():
 
 def test_unknown_item_key_rejected(monkeypatch):
     payload = {
-        "items": [{"name": "milk", "quantity": 1, "sku": "x"}],
+        "items": [
+            {
+                "name": "milk",
+                "quantity": 1,
+                "brand": None,
+                "size": "1L",
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+                "sku": "x",
+            }
+        ],
         "needs_clarification": False,
         "clarification_questions": [],
         "customer_language": "english",
@@ -121,7 +156,18 @@ def test_unknown_item_key_rejected(monkeypatch):
 
 def test_invalid_quantity(monkeypatch):
     payload = {
-        "items": [{"name": "milk", "quantity": 0}],
+        "items": [
+            {
+                "name": "milk",
+                "quantity": 0,
+                "brand": None,
+                "size": "1L",
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            }
+        ],
         "needs_clarification": False,
         "clarification_questions": [],
         "customer_language": "english",
@@ -136,7 +182,18 @@ def test_invalid_quantity(monkeypatch):
 
 def test_empty_item_name(monkeypatch):
     payload = {
-        "items": [{"name": "   ", "quantity": 1}],
+        "items": [
+            {
+                "name": "   ",
+                "quantity": 1,
+                "brand": None,
+                "size": None,
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            }
+        ],
         "needs_clarification": False,
         "clarification_questions": [],
         "customer_language": "english",
@@ -157,7 +214,17 @@ def test_invalid_json(monkeypatch):
 
 def test_default_quantity_when_omitted(monkeypatch):
     payload = {
-        "items": [{"name": "bread"}],
+        "items": [
+            {
+                "name": "bread",
+                "brand": None,
+                "size": "big",
+                "variant": "white",
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            }
+        ],
         "needs_clarification": False,
         "clarification_questions": [],
         "customer_language": "english",
@@ -180,8 +247,26 @@ def test_missing_api_key(monkeypatch):
 def test_roman_urdu_mixed_order_shape(monkeypatch):
     payload = {
         "items": [
-            {"name": "milk", "quantity": 2},
-            {"name": "eggs", "quantity": 1},
+            {
+                "name": "milk",
+                "quantity": 2,
+                "brand": "olpers",
+                "size": "1L",
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            },
+            {
+                "name": "eggs",
+                "quantity": 1,
+                "brand": None,
+                "size": None,
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            },
         ],
         "needs_clarification": False,
         "clarification_questions": [],
@@ -191,12 +276,24 @@ def test_roman_urdu_mixed_order_shape(monkeypatch):
     _patch_openai_client(monkeypatch, json.dumps(payload))
 
     result = extract_order_with_ai("2 doodh aur anday bhej do")
-    assert result == payload
+    assert result["customer_language"] == "urdu"
+    assert {x["name"] for x in result["items"]} == {"milk", "eggs"}
 
 
 def test_extract_order_as_json_roundtrip(monkeypatch):
     payload = {
-        "items": [{"name": "milk", "quantity": 2}],
+        "items": [
+            {
+                "name": "milk",
+                "quantity": 2,
+                "brand": "almarai",
+                "size": "1L",
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            }
+        ],
         "needs_clarification": False,
         "clarification_questions": [],
         "customer_language": "english",
@@ -205,7 +302,61 @@ def test_extract_order_as_json_roundtrip(monkeypatch):
     _patch_openai_client(monkeypatch, json.dumps(payload))
 
     out = extract_order_as_json("2 milk", indent=None)
-    assert json.loads(out) == payload
+    assert json.loads(out)["items"][0]["name"] == "milk"
+
+
+@pytest.mark.parametrize(
+    ("item", "is_complete", "missing"),
+    [
+        ({"name": "eggs", "quantity": 12, "brand": None, "size": None, "variant": None}, True, []),
+        ({"name": "milk", "quantity": 1, "brand": None, "size": "1L", "variant": None}, False, ["brand"]),
+        ({"name": "bread", "quantity": None, "brand": None, "size": None, "variant": None}, False, ["quantity", "variant"]),
+        ({"name": "pepsi", "quantity": 2, "brand": None, "size": None, "variant": None}, False, ["size"]),
+        ({"name": "water", "quantity": None, "brand": None, "size": None, "variant": None}, False, ["quantity", "size"]),
+        ({"name": "tomatoes", "quantity": 1, "brand": None, "size": None, "variant": None}, True, []),
+    ],
+)
+def test_apply_item_rules_completeness(item, is_complete, missing):
+    order = {
+        "items": [
+            {
+                **item,
+                "is_complete": False,
+                "missing_fields": [],
+                "clarification_question": None,
+            }
+        ],
+        "needs_clarification": False,
+        "clarification_questions": [],
+        "customer_language": "english",
+        "notes": "",
+    }
+    apply_item_rules(order)
+    assert order["items"][0]["is_complete"] is is_complete
+    assert order["items"][0]["missing_fields"] == missing
+
+
+def test_validate_order_response_rejects_invalid_missing_fields_type():
+    payload = {
+        "items": [
+            {
+                "name": "milk",
+                "quantity": 1,
+                "brand": None,
+                "size": "1L",
+                "variant": None,
+                "is_complete": False,
+                "missing_fields": "brand",
+                "clarification_question": "Which brand?",
+            }
+        ],
+        "needs_clarification": True,
+        "clarification_questions": ["Which brand?"],
+        "customer_language": "english",
+        "notes": "",
+    }
+    with pytest.raises(ValueError, match=r"missing_fields"):
+        validate_order_response(payload)
 
 
 @pytest.mark.integration
